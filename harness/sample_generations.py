@@ -15,7 +15,7 @@ from pathlib import Path
 import torch
 from transformers import AutoConfig, AutoTokenizer, LlamaForCausalLM
 
-from data import MODEL_CONFIG_ID, MODEL_CONFIG_REV
+from data import DATA_REV, MODEL_CONFIG_ID, MODEL_CONFIG_REV
 from training_fcm import DEFAULT_SEED
 
 
@@ -23,6 +23,43 @@ DEFAULT_PROMPT = (
     "Eagerly, a girl named Kim went hiking with her friends. "
     "They found a secret passageway under a big rock."
 )
+
+
+def discover_latest_checkpoints(run_root: str | Path, seed: int = DEFAULT_SEED,
+                               regime: str = "uniform_mrd",
+                               data_budgets_mib=None) -> list[dict]:
+    """Select the latest saved checkpoint per unique-token budget.
+
+    Matching folders are combined by budget, regime, and seed, so an extension
+    in a new hash-suffixed folder supersedes the earlier checkpoint trajectory.
+    """
+    requested_budgets = (None if data_budgets_mib is None else
+                         {int(round(value * 1024**2)) for value in data_budgets_mib})
+    selected = {}
+    for settings_path in Path(run_root).glob("*/settings.json"):
+        try:
+            settings = json.loads(settings_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if (settings.get("model") != MODEL_CONFIG_REV or
+                settings.get("dataset") != DATA_REV or
+                settings.get("regime") != regime or settings.get("seed") != seed):
+            continue
+        budget = settings.get("unique_train_tokens")
+        if budget is None or (requested_budgets is not None and budget not in requested_budgets):
+            continue
+        for checkpoint in settings_path.parent.glob("step-*.pt"):
+            try:
+                step = int(checkpoint.stem.removeprefix("step-"))
+            except ValueError:
+                continue
+            record = {"budget": budget, "step": step, "checkpoint": checkpoint,
+                      "settings": settings, "modified": checkpoint.stat().st_mtime}
+            previous = selected.get(budget)
+            if previous is None or (step, record["modified"]) > (
+                    previous["step"], previous["modified"]):
+                selected[budget] = record
+    return [selected[budget] for budget in sorted(selected, reverse=True)]
 
 
 def find_checkpoint(run_or_checkpoint: str | Path) -> Path:
